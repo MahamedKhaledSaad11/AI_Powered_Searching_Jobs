@@ -1,6 +1,6 @@
 (() => {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const randomDelay = (minMs = 1600, maxMs = 2800) =>
+  const randomDelay = (minMs = 900, maxMs = 1500) =>
     Math.floor(Math.random() * (maxMs - minMs + 1)) + minMs;
 
   function cleanText(value) {

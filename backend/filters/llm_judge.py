@@ -210,6 +210,10 @@ def evaluate_keyword_fallback(job: JobDetailItem, min_score: int = 6) -> Evaluat
     )
 
 
+def _redact_secrets(text: str) -> str:
+    return re.sub(r"([?&]key=)[^&\s'\"]+", r"\1***", text)
+
+
 async def evaluate_job(
     job: JobDetailItem,
     settings: Settings,
@@ -223,13 +227,19 @@ async def evaluate_job(
             try:
                 return await _call_gemini(http, job, settings)
             except Exception as exc:
-                logger.warning("Gemini evaluation failed (%s); trying fallback.", exc)
+                logger.warning(
+                    "Gemini evaluation failed (%s); trying fallback.",
+                    _redact_secrets(str(exc)),
+                )
 
         if settings.has_groq:
             try:
                 return await _call_groq(http, job, settings)
             except Exception as exc:
-                logger.warning("Groq evaluation failed (%s); using keyword fallback.", exc)
+                logger.warning(
+                    "Groq evaluation failed (%s); using keyword fallback.",
+                    _redact_secrets(str(exc)),
+                )
 
         return evaluate_keyword_fallback(job, settings.min_score)
     finally:

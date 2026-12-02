@@ -45,6 +45,13 @@ def _configure_logging() -> None:
     root.addHandler(stream_handler)
     root.addHandler(file_handler)
 
+    # Prevent httpx from logging full URLs containing ?key=... or /bot<TOKEN>/
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+logger = logging.getLogger("radar")
+
 
 def create_app(
     settings: Settings | None = None,
@@ -125,6 +132,14 @@ def create_app(
             else:
                 candidates.append(item.external_id)
 
+        logger.info(
+            "[PREFILTER] %s -> total=%d seen=%d rejected=%d candidates=%d",
+            req.platform,
+            len(req.items),
+            len(already_seen),
+            len(rejected),
+            len(candidates),
+        )
         return PrefilterResponse(
             already_seen_ids=already_seen,
             rejected_ids=rejected,
@@ -188,6 +203,13 @@ def create_app(
                 )
             )
 
+        logger.info(
+            "[INGEST] %s -> processed=%d notified=%d rejected=%d",
+            req.platform,
+            len(outcomes),
+            notified_count,
+            rejected_count,
+        )
         return IngestResponse(
             processed=len(outcomes),
             notified=notified_count,

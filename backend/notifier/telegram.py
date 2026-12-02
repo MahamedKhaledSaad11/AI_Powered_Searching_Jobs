@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import logging
+import re
 
 import httpx
 
@@ -94,7 +95,8 @@ async def send_telegram_html(
         resp.raise_for_status()
         return True
     except Exception as exc:
-        logger.error("Failed to send Telegram message: %s", exc)
+        safe_err = re.sub(r"/bot[^/\s]+/", "/bot***/", str(exc))
+        logger.error("Failed to send Telegram message: %s", safe_err)
         return False
     finally:
         if owns_client:

@@ -2,6 +2,8 @@ import { BACKEND_BASE_URL, PLATFORM_ADAPTERS } from "./adapters.js";
 
 const SCAN_ALARM_NAME = "radar_scan_alarm";
 const HEALTH_ALARM_NAME = "radar_health_alarm";
+const STALE_SCAN_MS = 2 * 60 * 1000; // Auto-recover lock if MV3 worker was killed mid-scan
+const DETAIL_CHUNK_SIZE = 3; // Keep every executeScript call well under Brave's 30s MV3 limit
 
 const DEFAULT_STATE = {
   paused: false,
@@ -13,11 +15,22 @@ const DEFAULT_STATE = {
   lastError: "",
   blockedPlatform: null,
   isScanning: false,
+  scanStartedAt: null,
 };
 
 async function getState() {
   const stored = await chrome.storage.local.get(Object.keys(DEFAULT_STATE));
-  return { ...DEFAULT_STATE, ...stored };
+  const merged = { ...DEFAULT_STATE, ...stored };
+  // Auto-heal stale scanning lock if the MV3 service worker was terminated unexpectedly
+  if (
+    merged.isScanning &&
+    (!merged.scanStartedAt || Date.now() - merged.scanStartedAt > STALE_SCAN_MS)
+  ) {
+    merged.isScanning = false;
+    merged.scanStartedAt = null;
+    await chrome.storage.local.set({ isScanning: false, scanStartedAt: null });
+  }
+  return merged;
 }
 
 async function setState(patch) {
@@ -74,7 +87,9 @@ async function checkBackendHealth() {
   const state = await getState();
   try {
     const health = await backendFetch("/api/health");
-    if (state.paused) {
+    if (state.isScanning) {
+      await updateBadge("scanning");
+    } else if (state.paused) {
       await updateBadge("paused");
     } else if (state.lastStatus === "blocked") {
       await updateBadge("blocked");
@@ -93,7 +108,7 @@ async function checkBackendHealth() {
   }
 }
 
-function waitForTabComplete(tabId, timeoutMs = 25000) {
+function waitForTabComplete(tabId, timeoutMs = 20000) {
   return new Promise((resolve) => {
     let settled = false;
     const finish = (ok) => {
@@ -130,7 +145,6 @@ async function ensurePinnedTab(adapter) {
   const tabIds = { ...(state.tabIds || {}) };
   let tabId = tabIds[adapter.id];
 
-  // Verify previously tracked tab still exists
   if (tabId) {
     try {
       const existing = await chrome.tabs.get(tabId);
@@ -142,7 +156,6 @@ async function ensurePinnedTab(adapter) {
     }
   }
 
-  // Reuse any existing pinned tab pointing to the target listing URL
   if (!tabId) {
     const allTabs = await chrome.tabs.query({ pinned: true });
     const found = allTabs.find((t) => t.url && t.url.startsWith(adapter.urlPrefix));
@@ -174,7 +187,6 @@ async function ensurePinnedTab(adapter) {
 async function scanPlatform(adapter) {
   const tabId = await ensurePinnedTab(adapter);
 
-  // Inject modular parser script on-demand ONLY into the managed pinned tab
   await chrome.scripting.executeScript({
     target: { tabId },
     files: [adapter.parserFile],
@@ -233,58 +245,75 @@ async function scanPlatform(adapter) {
     };
   }
 
-  // Step 3: Fetch full inner detail pages ONLY for Stage 1 candidates (same-origin inside Brave tab)
-  const [detailExec] = await chrome.scripting.executeScript({
-    target: { tabId },
-    func: (globalKey, candidateItems) => window[globalKey].fetchDetails(candidateItems),
-    args: [adapter.globalKey, candidates],
-  });
+  // Step 3 & 4: Process candidates in small chunks of 3 so MV3 service worker stays alive
+  // and sends alerts progressively instead of waiting for a 40s monolithic batch.
+  let totalNotified = 0;
+  let totalProcessed = 0;
 
-  const detailResult = detailExec?.result || { blocked: false, items: [] };
-  if (detailResult.blocked) {
-    await setState({
-      lastStatus: "blocked",
-      blockedPlatform: adapter.id,
-      lastError: detailResult.reason,
+  for (let i = 0; i < candidates.length; i += DETAIL_CHUNK_SIZE) {
+    const chunk = candidates.slice(i, i + DETAIL_CHUNK_SIZE);
+    // Refresh scan heartbeat so stale-lock detector knows scan is actively progressing
+    await setState({ scanStartedAt: Date.now() });
+
+    const [detailExec] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (globalKey, candidateItems) => window[globalKey].fetchDetails(candidateItems),
+      args: [adapter.globalKey, chunk],
     });
-    await updateBadge("blocked");
-    await backendFetch("/api/system-alert", {
-      method: "POST",
-      body: JSON.stringify({
+
+    const detailResult = detailExec?.result || { blocked: false, items: [] };
+    const enrichedItems = detailResult.items || [];
+
+    if (enrichedItems.length > 0) {
+      const ingestResp = await backendFetch("/api/ingest", {
+        method: "POST",
+        body: JSON.stringify({
+          platform: adapter.id,
+          items: enrichedItems,
+        }),
+      });
+      totalNotified += ingestResp.notified || 0;
+      totalProcessed += ingestResp.processed || 0;
+    }
+
+    if (detailResult.blocked) {
+      await setState({
+        lastStatus: "blocked",
+        blockedPlatform: adapter.id,
+        lastError: detailResult.reason,
+      });
+      await updateBadge("blocked");
+      await backendFetch("/api/system-alert", {
+        method: "POST",
+        body: JSON.stringify({
+          platform: adapter.id,
+          alert_key: `cloudflare_${adapter.id}`,
+          title: `تحقق مطلوب على ${adapter.nameAr}`,
+          details: detailResult.reason,
+        }),
+      }).catch(() => {});
+      return {
         platform: adapter.id,
-        alert_key: `cloudflare_${adapter.id}`,
-        title: `تحقق مطلوب على ${adapter.nameAr}`,
-        details: detailResult.reason,
-      }),
-    }).catch(() => {});
+        blocked: true,
+        scanned: items.length,
+        candidates: totalProcessed,
+        notified: totalNotified,
+      };
+    }
   }
-
-  const enrichedItems = detailResult.items || [];
-  if (enrichedItems.length === 0) {
-    return { platform: adapter.id, blocked: detailResult.blocked, notified: 0 };
-  }
-
-  // Step 4: Send enriched candidate jobs to Python LLM judge + Telegram notifier
-  const ingestResp = await backendFetch("/api/ingest", {
-    method: "POST",
-    body: JSON.stringify({
-      platform: adapter.id,
-      items: enrichedItems,
-    }),
-  });
 
   return {
     platform: adapter.id,
     blocked: false,
     scanned: items.length,
-    candidates: enrichedItems.length,
-    notified: ingestResp.notified || 0,
+    candidates: totalProcessed,
+    notified: totalNotified,
   };
 }
 
 async function runFullScan({ force = false } = {}) {
   const state = await getState();
-  if (state.isScanning) {
+  if (state.isScanning && !force) {
     return { skipped: true, reason: "already_scanning" };
   }
   if (state.paused && !force) {
@@ -298,7 +327,12 @@ async function runFullScan({ force = false } = {}) {
     return { skipped: true, reason: "backend_offline" };
   }
 
-  await setState({ isScanning: true, blockedPlatform: null, lastError: "" });
+  await setState({
+    isScanning: true,
+    scanStartedAt: Date.now(),
+    blockedPlatform: null,
+    lastError: "",
+  });
   await updateBadge("scanning");
 
   const results = [];
@@ -310,6 +344,8 @@ async function runFullScan({ force = false } = {}) {
         const res = await scanPlatform(adapter);
         results.push(res);
         if (res.blocked) anyBlocked = true;
+        // Record progress timestamp after each completed platform
+        await setState({ lastScanAt: new Date().toISOString() });
       } catch (err) {
         results.push({ platform: adapter.id, error: String(err) });
       }
@@ -324,6 +360,7 @@ async function runFullScan({ force = false } = {}) {
 
     await setState({
       isScanning: false,
+      scanStartedAt: null,
       lastScanAt: new Date().toISOString(),
       lastStatus: finalStatus,
     });
@@ -335,15 +372,16 @@ async function runFullScan({ force = false } = {}) {
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
+  await setState({ isScanning: false, scanStartedAt: null });
   await ensureHealthAlarm();
   await scheduleNextScan();
   await runFullScan();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
+  await setState({ isScanning: false, scanStartedAt: null });
   await ensureHealthAlarm();
   await scheduleNextScan();
-  // Cold start: scan all unseen Page 1 jobs immediately on Brave startup
   await runFullScan();
 });
 
@@ -362,7 +400,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       let backend = null;
       try {
         backend = await backendFetch("/api/dashboard");
-        if (!state.paused && state.lastStatus === "offline") {
+        if (!state.paused && !state.isScanning && state.lastStatus === "offline") {
           await setState({ lastStatus: "ok", lastError: "" });
           await updateBadge("ok");
         }
