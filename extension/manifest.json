@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "رادار وظائف AI (مستقل وخمسات)",
+  "version": "1.0.0",
+  "description": "مراقبة مشاريع Computer Vision و Machine Learning على مستقل وخمسات بهدوء وإرسالها للوكيل المحلي.",
+  "permissions": [
+    "alarms",
+    "tabs",
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://mostaql.com/*",
+    "https://khamsat.com/*",
+    "http://127.0.0.1:8765/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "رادار وظائف AI",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
